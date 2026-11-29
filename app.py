@@ -1,6 +1,6 @@
 
 #Malicious Website Detector - with Login, History & Dashboard
-Run: python app.py
+#Run: python app.py
 Then open http://127.0.0.1:5000
 """
 
