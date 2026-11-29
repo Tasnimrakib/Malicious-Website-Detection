@@ -7,20 +7,36 @@ import sys
 import joblib
 import pandas as pd
 
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+if BASE_DIR not in sys.path:
+    sys.path.append(BASE_DIR)
+
 from feature_extraction import extract_features
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODEL_PATH = os.path.join(BASE_DIR, "models", "xgb_model.pkl")
-COLS_PATH = os.path.join(BASE_DIR, "models", "feature_columns.pkl")
+
+def _resolve_model_paths():
+    root_model = os.path.join(BASE_DIR, "xgb_model.pkl")
+    root_cols = os.path.join(BASE_DIR, "feature_columns.pkl")
+    models_dir_model = os.path.join(BASE_DIR, "models", "xgb_model.pkl")
+    models_dir_cols = os.path.join(BASE_DIR, "models", "feature_columns.pkl")
+
+    if os.path.exists(root_model) and os.path.exists(root_cols):
+        return root_model, root_cols
+    if os.path.exists(models_dir_model) and os.path.exists(models_dir_cols):
+        return models_dir_model, models_dir_cols
+    return root_model, root_cols
+
+
+MODEL_PATH, COLS_PATH = _resolve_model_paths()
 
 
 def load_model():
-    if not os.path.exists(MODEL_PATH) or not os.path.exists(COLS_PATH):
+    model_path, cols_path = _resolve_model_paths()
+    if not os.path.exists(model_path) or not os.path.exists(cols_path):
         print("[ERROR] Model not found. Please run train.py first.")
         sys.exit(1)
-    model = joblib.load(MODEL_PATH)
-    feature_columns = joblib.load(COLS_PATH)
+    model = joblib.load(model_path)
+    feature_columns = joblib.load(cols_path)
     return model, feature_columns
 
 
