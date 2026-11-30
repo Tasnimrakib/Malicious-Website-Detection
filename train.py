@@ -1,141 +1,154 @@
 """
-Train XGBoost model for Malicious Website Detection (Medium Version)
+Train and compare Random Forest and XGBoost for Malicious Website Detection.
+
+Usage:
+    python src/train.py                       # data/urls.csv, lexical features only
+    python src/train.py --data data/big.csv --max-rows 200000
+    python src/train.py --whois               # include WHOIS (only for small datasets!)
+
+Outputs (models/):
+    xgb_model.pkl, feature_columns.pkl   -> used by the web app
+    rf_model.pkl                         -> comparison only (large, do not commit)
+    metrics.json                         -> model comparison table (for the paper)
+    test_set.csv                         -> held-out URLs (used by adversarial_test.py)
+    shap_summary.png                     -> SHAP plot (only if `shap` is installed)
 """
 
 import os
 import sys
-import pandas as pd
+import json
+import time
+import argparse
 import joblib
+import pandas as pd
 from xgboost import XGBClassifier
+from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
-from sklearn.metrics import classification_report, accuracy_score, confusion_matrix, roc_auc_score
-from tqdm import tqdm
+from sklearn.metrics import (accuracy_score, precision_score, recall_score,
+                             f1_score, roc_auc_score, confusion_matrix,
+                             classification_report)
 
-# Add parent so we can import feature_extraction
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from feature_extraction import extract_features
+from data_utils import load_dataset, build_features
 
-# Paths
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DATA_PATH = os.path.join(BASE_DIR, "data", "urls.csv")
 MODEL_DIR = os.path.join(BASE_DIR, "models")
 os.makedirs(MODEL_DIR, exist_ok=True)
 
 
-def load_dataset(path: str) -> pd.DataFrame:
-    if not os.path.exists(path):
-        print(f"[ERROR] Dataset not found: {path}")
-        print("Please put a CSV file named 'urls.csv' inside the data/ folder.")
-        print("Required columns: url, label  (label: 0=Benign, 1=Malicious)")
-        sys.exit(1)
-
-    df = pd.read_csv(path)
-    # Normalize column names
-    df.columns = [c.strip().lower() for c in df.columns]
-
-    if "url" not in df.columns or "label" not in df.columns:
-        print("[ERROR] CSV must have columns: url, label")
-        sys.exit(1)
-
-    # Clean
-    df = df.dropna(subset=["url", "label"])
-    df["label"] = df["label"].astype(int)
-    df = df[df["label"].isin([0, 1])]
-    df = df.drop_duplicates(subset=["url"])
-
-    print(f"Loaded {len(df)} unique URLs")
-    print(f"  Benign   : {(df['label']==0).sum()}")
-    print(f"  Malicious: {(df['label']==1).sum()}")
-    return df
-
-
-def build_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list]:
-    print("\nExtracting features... (this may take time if WHOIS is enabled)")
-    feature_list = []
-    labels = []
-    failed = 0
-
-    for _, row in tqdm(df.iterrows(), total=len(df), desc="Features"):
-        feats = extract_features(str(row["url"]))
-        if feats is not None:
-            feature_list.append(feats)
-            labels.append(int(row["label"]))
-        else:
-            failed += 1
-
-    print(f"Successfully extracted: {len(feature_list)} | Failed: {failed}")
-    features_df = pd.DataFrame(feature_list)
-    return features_df, labels
-
-
-def train():
-    df = load_dataset(DATA_PATH)
-    X, y = build_features(df)
-
-    if len(X) < 50:
-        print("[ERROR] Too few samples after feature extraction. Need more data.")
-        sys.exit(1)
-
-    # Fill any remaining NaNs
-    X = X.fillna(-1)
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y
-    )
-
-    print("\nTraining XGBoost model...")
-    model = XGBClassifier(
-        n_estimators=250,
-        max_depth=8,
-        learning_rate=0.08,
-        subsample=0.85,
-        colsample_bytree=0.85,
-        min_child_weight=2,
-        gamma=0.1,
-        reg_alpha=0.1,
-        reg_lambda=1.0,
-        random_state=42,
-        eval_metric="logloss",
-        n_jobs=-1,
-    )
-
-    model.fit(X_train, y_train, eval_set=[(X_test, y_test)], verbose=False)
-
-    # Evaluation
+def evaluate(name, model, X_test, y_test, train_seconds):
     y_pred = model.predict(X_test)
     y_proba = model.predict_proba(X_test)[:, 1]
-
-    print("\n" + "=" * 50)
-    print("RESULTS")
-    print("=" * 50)
-    print(f"Accuracy : {accuracy_score(y_test, y_pred):.4f}")
-    try:
-        print(f"ROC-AUC  : {roc_auc_score(y_test, y_proba):.4f}")
-    except Exception:
-        pass
-    print("\nClassification Report:")
+    metrics = {
+        "model": name,
+        "accuracy": round(accuracy_score(y_test, y_pred), 4),
+        "precision": round(precision_score(y_test, y_pred), 4),
+        "recall": round(recall_score(y_test, y_pred), 4),
+        "f1": round(f1_score(y_test, y_pred), 4),
+        "roc_auc": round(roc_auc_score(y_test, y_proba), 4),
+        "train_seconds": round(train_seconds, 1),
+    }
+    print(f"\n--- {name} ---")
     print(classification_report(y_test, y_pred, target_names=["Benign", "Malicious"]))
-    print("Confusion Matrix:")
-    print(confusion_matrix(y_test, y_pred))
+    print("Confusion matrix:\n", confusion_matrix(y_test, y_pred))
+    return metrics
 
-    # Feature importance (top 15)
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", default=os.path.join(BASE_DIR, "data", "urls.csv"))
+    parser.add_argument("--max-rows", type=int, default=200000,
+                        help="Sample at most N rows (keeps training fast). 0 = use all.")
+    parser.add_argument("--whois", action="store_true",
+                        help="Add WHOIS domain-age features (very slow; small datasets only).")
+    args = parser.parse_args()
+
+    if not os.path.exists(args.data):
+        fallback = os.path.join(BASE_DIR, "data", "urls_sample.csv")
+        print(f"{args.data} not found -> using {fallback}")
+        args.data = fallback
+
+    df = load_dataset(args.data, max_rows=args.max_rows or None)
+    X, y, urls = build_features(df["url"], df["label"], use_whois=args.whois)
+
+    if len(X) < 50:
+        print("[ERROR] Too few samples after feature extraction.")
+        sys.exit(1)
+    X = X.fillna(-1)
+
+    X_train, X_test, y_train, y_test, _, urls_test = train_test_split(
+        X, y, urls, test_size=0.2, random_state=42, stratify=y
+    )
+
+    # ---------- XGBoost ----------
+    t0 = time.time()
+    xgb = XGBClassifier(
+        n_estimators=250, max_depth=8, learning_rate=0.08, subsample=0.85,
+        colsample_bytree=0.85, min_child_weight=2, gamma=0.1, reg_alpha=0.1,
+        reg_lambda=1.0, random_state=42, eval_metric="logloss", n_jobs=-1,
+    )
+    xgb.fit(X_train, y_train, eval_set=[(X_test, y_test)], verbose=False)
+    xgb_metrics = evaluate("XGBoost", xgb, X_test, y_test, time.time() - t0)
+
+    # ---------- Random Forest ----------
+    t0 = time.time()
+    rf = RandomForestClassifier(
+        n_estimators=100, max_depth=25, min_samples_leaf=2,
+        random_state=42, n_jobs=-1,
+    )
+    rf.fit(X_train, y_train)
+    rf_metrics = evaluate("RandomForest", rf, X_test, y_test, time.time() - t0)
+
+    # ---------- Comparison ----------
+    comparison = pd.DataFrame([xgb_metrics, rf_metrics])
+    print("\n" + "=" * 60)
+    print("MODEL COMPARISON")
+    print("=" * 60)
+    print(comparison.to_string(index=False))
+
+    # ---------- Feature importance ----------
     importance = pd.DataFrame({
-        "feature": X.columns,
-        "importance": model.feature_importances_
-    }).sort_values("importance", ascending=False)
-    print("\nTop 15 Important Features:")
+        "feature": X.columns, "xgboost": xgb.feature_importances_,
+        "random_forest": rf.feature_importances_,
+    }).sort_values("xgboost", ascending=False)
+    print("\nTop 15 features:")
     print(importance.head(15).to_string(index=False))
 
-    # Save
-    model_path = os.path.join(MODEL_DIR, "xgb_model.pkl")
-    cols_path = os.path.join(MODEL_DIR, "feature_columns.pkl")
-    joblib.dump(model, model_path)
-    joblib.dump(list(X.columns), cols_path)
+    # ---------- Save ----------
+    joblib.dump(xgb, os.path.join(MODEL_DIR, "xgb_model.pkl"), compress=3)
+    joblib.dump(list(X.columns), os.path.join(MODEL_DIR, "feature_columns.pkl"))
+    joblib.dump(rf, os.path.join(MODEL_DIR, "rf_model.pkl"), compress=3)
 
-    print(f"\nModel saved → {model_path}")
-    print(f"Columns saved → {cols_path}")
+    with open(os.path.join(MODEL_DIR, "metrics.json"), "w") as f:
+        json.dump({"dataset": os.path.basename(args.data), "rows_used": len(X),
+                   "whois_features": args.whois,
+                   "results": [xgb_metrics, rf_metrics]}, f, indent=2)
+
+    # Held-out URLs (max 20k) for adversarial_test.py
+    test_df = pd.DataFrame({"url": urls_test, "label": y_test})
+    if len(test_df) > 20000:
+        test_df = test_df.sample(n=20000, random_state=42)
+    test_df.to_csv(os.path.join(MODEL_DIR, "test_set.csv"), index=False)
+
+    # ---------- SHAP plot (optional) ----------
+    try:
+        import shap
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        sample = X_test.sample(n=min(2000, len(X_test)), random_state=42)
+        shap_values = shap.TreeExplainer(xgb).shap_values(sample)
+        shap.summary_plot(shap_values, sample, show=False)
+        plt.tight_layout()
+        plt.savefig(os.path.join(MODEL_DIR, "shap_summary.png"), dpi=150)
+        plt.close()
+        print("SHAP summary plot saved -> models/shap_summary.png")
+    except ImportError:
+        print("(Skipped SHAP plot: run `pip install shap matplotlib` to create it)")
+
+    print("\nSaved models/xgb_model.pkl, feature_columns.pkl, rf_model.pkl, metrics.json")
     print("Training finished successfully!")
 
 
 if __name__ == "__main__":
-    train()
+    main()

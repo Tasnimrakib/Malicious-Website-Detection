@@ -56,7 +56,7 @@ pip install -r requirements.txt
 ```bash
 python src/train.py
 ```
-- Uses `data/urls.csv`
+- Uses `data/urls.csv  (or pass --data path)`
 - Saves model to `models/xgb_model.pkl`
 
 ### 2. Command Line Prediction
@@ -92,7 +92,33 @@ For better accuracy, download a larger dataset:
 - UCI: PhiUSIIL Phishing URL Dataset
 - Combine PhishTank + OpenPhish + Alexa/Tranco top sites
 
-Replace `data/urls.csv` with your larger file and re-train.
+Replace `data/urls.csv  (or pass --data path)` with your larger file and re-train.
+
+## Research Workflow (new)
+
+```bash
+# 1. Train + compare Random Forest vs XGBoost (lexical features, large dataset)
+python src/train.py --data data/urls_big.csv --max-rows 200000
+#    -> models/metrics.json, xgb_model.pkl, rf_model.pkl, shap_summary.png
+
+# 2. Cross-dataset test (a dataset NOT used for training)
+python src/evaluate.py --data data/other_dataset.csv
+
+# 3. Evasion / adversarial test
+python src/adversarial_test.py
+```
+
+- `--whois` adds WHOIS features but is extremely slow: use it only on small samples.
+- Per-URL explanations in the web app use XGBoost's built-in TreeSHAP.
+- Dataset: put the CSV in `data/` (columns `url` + `label`/`type`/`result`; text labels like
+  benign/phishing/malware are converted to 0/1 automatically).
+
+## Deploying on Render
+
+1. Commit `models/xgb_model.pkl` and `models/feature_columns.pkl` (small).
+2. Environment variables: `SECRET_KEY` (random string), optional `ENABLE_WHOIS=0` (faster).
+3. Start command: `gunicorn app:app`
+4. SQLite (`database.db`) is wiped on free-tier restarts.
 
 ## Notes
 

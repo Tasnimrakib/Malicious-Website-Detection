@@ -13,10 +13,14 @@ from flask import (Flask, request, render_template_string, redirect,
                    url_for, session, flash, g)
 
 sys.path.append(os.path.join(os.path.dirname(__file__), "src"))
-from predict import predict_url, load_model
+from werkzeug.security import generate_password_hash, check_password_hash
+from predict import predict_url, load_model, explain_prediction
 
 app = Flask(__name__)
-app.secret_key = "malicious-detector-secret-key-change-this"
+# Set SECRET_KEY as an environment variable on Render (Environment tab).
+app.secret_key = os.environ.get("SECRET_KEY", "dev-only-insecure-key")
+if app.secret_key == "dev-only-insecure-key":
+    print("[WARNING] SECRET_KEY env var not set - using an insecure development key.")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "database.db")
@@ -252,14 +256,14 @@ def register():
 
         if not username or not password:
             flash("Username and password required.", "danger")
-        elif len(password) < 4:
-            flash("Password must be at least 4 characters.", "danger")
+        elif len(password) < 6:
+            flash("Password must be at least 6 characters.", "danger")
         else:
             db = get_db()
             try:
                 db.execute(
                     "INSERT INTO users (username, password, created_at) VALUES (?, ?, ?)",
-                    (username, password, datetime.now().isoformat())
+                    (username, generate_password_hash(password), datetime.now().isoformat())
                 )
                 db.commit()
                 flash("Registration successful! Please login.", "success")
@@ -299,10 +303,19 @@ def login():
         password = request.form.get("password", "").strip()
         db = get_db()
         user = db.execute(
-            "SELECT * FROM users WHERE username = ? AND password = ?",
-            (username, password)
+            "SELECT * FROM users WHERE username = ?", (username,)
         ).fetchone()
+        valid = False
         if user:
+            stored = user["password"]
+            if stored.startswith(("pbkdf2:", "scrypt:")):
+                valid = check_password_hash(stored, password)
+            elif stored == password:  # old plain-text account: accept once, then upgrade
+                valid = True
+                db.execute("UPDATE users SET password = ? WHERE id = ?",
+                           (generate_password_hash(password), user["id"]))
+                db.commit()
+        if valid:
             session["user_id"] = user["id"]
             session["username"] = user["username"]
             flash(f"Welcome back, {username}!", "success")
@@ -421,6 +434,8 @@ def check():
 
     if request.method == "POST":
         url = request.form.get("url", "").strip()
+        if url and not MODEL_LOADED:
+            flash("Model not loaded on the server. Train the model and commit models/xgb_model.pkl.", "danger")
         if url and MODEL_LOADED:
             label, conf, feats = predict_url(url, MODEL, FEATURE_COLUMNS)
 
@@ -447,6 +462,7 @@ def check():
                 "has_ip": "Yes" if feats and feats.get("has_ip") else "No",
                 "entropy": feats.get("entropy", 0) if feats else 0,
                 "subdomains": feats.get("num_subdomains", 0) if feats else 0,
+                "explanation": explain_prediction(feats, MODEL, FEATURE_COLUMNS) if feats else [],
             }
 
     return render_template_string("""
@@ -457,6 +473,11 @@ def check():
     <div class="container">
         <div class="card">
             <h2>🔍 Check URL</h2>
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% for cat, msg in messages %}
+                    <div class="flash {{ cat }}">{{ msg }}</div>
+                {% endfor %}
+            {% endwith %}
             <form method="POST">
                 <div class="form-row">
                     <input type="text" name="url" placeholder="Paste any URL here..." 
@@ -479,6 +500,22 @@ def check():
                     <div>URL Entropy: <span>{{ result_data.entropy }}</span></div>
                     <div>Subdomains: <span>{{ result_data.subdomains }}</span></div>
                 </div>
+                {% if result_data.explanation %}
+                <div class="details" style="margin-top:20px;border-top:1px solid rgba(255,255,255,0.15);padding-top:15px;">
+                    <strong style="color:#fff;">Why this result? (top factors)</strong>
+                    {% for e in result_data.explanation %}
+                    <div style="display:flex;justify-content:space-between;gap:12px;">
+                        <span>{{ e.label }}: <span>{{ e.value }}</span></span>
+                        <span style="color:{{ '#ff6b6b' if e.direction == 'malicious' else '#51cf66' }};white-space:nowrap;">
+                            {{ '%+.2f'|format(e.impact) }} → {{ e.direction }}
+                        </span>
+                    </div>
+                    {% endfor %}
+                    <div style="color:#999;font-size:0.8rem;margin-top:8px;">
+                        Red pushes toward Malicious, green toward Benign (TreeSHAP values).
+                    </div>
+                </div>
+                {% endif %}
             </div>
             {% endif %}
         </div>
@@ -537,6 +574,7 @@ def history():
 # ==================== RUN ====================
 
 if __name__ == "__main__":
-    print("Starting server at http://127.0.0.1:5000")
-    print("Open browser → http://127.0.0.1:5000")
-    app.run(debug=True, host="0.0.0.0", port=5000)
+    port = int(os.environ.get("PORT", 5000))
+    debug = os.environ.get("FLASK_DEBUG", "0") == "1"
+    print(f"Starting server at http://127.0.0.1:{port}")
+    app.run(debug=debug, host="0.0.0.0", port=port)

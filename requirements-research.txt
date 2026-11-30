@@ -1,0 +1,3 @@
+# Only needed on your own computer for the SHAP plot (NOT needed on Render)
+shap>=0.44.0
+matplotlib>=3.7.0

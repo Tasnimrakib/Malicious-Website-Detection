@@ -1,5 +1,6 @@
 import re
 import math
+import concurrent.futures
 from datetime import datetime
 from urllib.parse import urlparse
 import tldextract
@@ -12,22 +13,28 @@ except ImportError:
     WHOIS_AVAILABLE = False
 
 
-def get_domain_age(domain: str) -> int:
-    """Return domain age in days. Returns -1 on failure."""
+_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+
+def _whois_lookup(domain: str) -> int:
+    w = whois.whois(domain)
+    creation_date = w.creation_date
+    if isinstance(creation_date, list):
+        creation_date = creation_date[0] if creation_date else None
+    if creation_date is None:
+        return -1
+    # Handle timezone-aware dates
+    if creation_date.tzinfo is not None:
+        creation_date = creation_date.replace(tzinfo=None)
+    return max((datetime.now() - creation_date).days, 0)
+
+
+def get_domain_age(domain: str, timeout: int = 5) -> int:
+    """Return domain age in days. Returns -1 on failure or timeout."""
     if not WHOIS_AVAILABLE or not domain:
         return -1
     try:
-        w = whois.whois(domain)
-        creation_date = w.creation_date
-        if isinstance(creation_date, list):
-            creation_date = creation_date[0] if creation_date else None
-        if creation_date is None:
-            return -1
-        # Handle timezone-naive dates
-        if creation_date.tzinfo is not None:
-            creation_date = creation_date.replace(tzinfo=None)
-        age = (datetime.now() - creation_date).days
-        return max(age, 0)
+        return _executor.submit(_whois_lookup, domain).result(timeout=timeout)
     except Exception:
         return -1
 
@@ -39,10 +46,13 @@ def calculate_entropy(text: str) -> float:
     return -sum(p * math.log2(p) for p in prob if p > 0)
 
 
-def extract_features(url: str) -> dict | None:
+def extract_features(url: str, use_whois: bool = True) -> dict | None:
     """
     Extract lexical + host-based features from a URL.
     Returns dict of features or None if URL is invalid.
+
+    use_whois=False skips the (slow) WHOIS lookup and leaves out the
+    host-based features. Use this when training on large datasets.
     """
     if not isinstance(url, str) or len(url.strip()) < 4:
         return None
@@ -121,10 +131,11 @@ def extract_features(url: str) -> dict | None:
     features["suspicious_tld"] = 1 if ext.suffix.lower() in suspicious_tlds else 0
 
     # ========== Host-based Features ==========
-    age = get_domain_age(domain)
-    features["domain_age_days"] = age
-    features["is_short_lived"] = 1 if 0 <= age < 90 else 0
-    features["is_very_new"] = 1 if 0 <= age < 30 else 0
+    if use_whois:
+        age = get_domain_age(domain)
+        features["domain_age_days"] = age
+        features["is_short_lived"] = 1 if 0 <= age < 90 else 0
+        features["is_very_new"] = 1 if 0 <= age < 30 else 0
 
     return features
 
